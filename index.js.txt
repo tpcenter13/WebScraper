@@ -1,0 +1,448 @@
+const puppeteer = require('puppeteer');
+const readline = require('readline');
+require('dotenv').config();
+
+const VERCEL_APP_URL = process.env.VERCEL_APP_URL;
+
+const BUSINESS_TYPES = [
+  { label: 'Restaurant', keyword: 'restaurant' },
+  { label: 'Dental Clinic', keyword: 'dental' },
+  { label: 'Veterinary Clinic', keyword: 'veterinary' },
+  { label: 'Gym', keyword: 'gym' },
+];
+
+const ask = (rl, q) => new Promise(res => rl.question(q, res));
+
+const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const BLOCKED_DOMAINS = [
+  'example.com', 'sentry.io', 'wix.com', 'google.com', 'bing.com',
+  'microsoft.com', 'wixpress.com', 'squarespace.com', 'godaddy.com',
+  'amazonaws.com', 'cloudflare.com', 'facebook.com', 'instagram.com',
+];
+const SKIP_DOMAINS = [
+  'yelp.com', 'jobstreet.com', 'indeed.com', 'linkedin.com',
+  'youtube.com', 'wikipedia.org', 'clinicfinderph.com', 'vetphilippines.com',
+  'google.com', 'bing.com',
+];
+
+function filterEmails(emails) {
+  return [...new Set(emails)].filter(e =>
+    !BLOCKED_DOMAINS.some(b => e.includes(b)) &&
+    !e.startsWith('no-reply') &&
+    !e.startsWith('noreply') &&
+    e.includes('@')
+  );
+}
+
+// ─── NEW: aggressively clean a raw name string ───────────────────────────────
+function cleanBusinessName(raw) {
+  if (!raw) return '';
+  return raw
+    // strip everything after a " - Facebook", " | Facebook", etc.
+    .replace(/[-|]?\s*(Facebook|Instagram|Twitter|Yelp|Google Maps|Maps).*/i, '')
+    // strip date-like fragments  e.g. "Apr 6, 2026 —"
+    .replace(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4}\s*[—–-]?/gi, '')
+    // strip "Contact info." and everything after
+    .replace(/Contact info\.?.*/i, '')
+    // strip phone numbers
+    .replace(/\+?\d[\d\s\-().]{7,}/g, '')
+    // strip email addresses that leaked into name
+    .replace(EMAIL_REGEX, '')
+    // strip common label prefixes
+    .replace(/^(Email|Contact|Tel|Phone|Website)\s*:/i, '')
+    // strip trailing punctuation / dashes
+    .replace(/[\s|•·:,—–\-]+$/, '')
+    // collapse multiple spaces
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+async function waitForCaptcha(page) {
+  console.log('\n🔴 CAPTCHA detected! Please solve it in the browser window...');
+  console.log('⏳ Script will automatically continue once solved.\n');
+  await page.waitForFunction(() => {
+    const title = document.title.toLowerCase();
+    return !title.includes('captcha') &&
+           !title.includes('unusual traffic') &&
+           !title.includes('sorry');
+  }, { timeout: 120000 });
+  console.log('✅ CAPTCHA solved! Continuing...\n');
+  await new Promise(r => setTimeout(r, 1500));
+}
+
+async function scrapeGooglePage(page) {
+  return await page.evaluate(() => {
+    const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+    const leads = [];
+    const usedEmails = new Set();
+
+    function cleanName(name) {
+      return name
+        // strip Facebook/social suffixes and everything after
+        .replace(/[-|]?\s*(Facebook|Instagram|Twitter|Yelp|Google Maps|Maps).*/i, '')
+        // strip date fragments
+        .replace(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4}\s*[—–-]?/gi, '')
+        // strip "Contact info." and everything after
+        .replace(/Contact info\.?.*/i, '')
+        // strip phone numbers
+        .replace(/\+?\d[\d\s\-().]{7,}/g, '')
+        // strip email addresses
+        .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '')
+        // strip label prefixes
+        .replace(/^(Email|Contact|Tel|Phone)\s*:/i, '')
+        // strip trailing junk
+        .replace(/[\s|•·:,—–\-]+$/, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+    }
+
+    function addLead(name, email, sourceUrl) {
+      const e = email.toLowerCase();
+      if (usedEmails.has(e)) return;
+      // skip truncated TLDs
+      if (e.match(/@[^.]+\.(co|ne|or)$/) && !e.endsWith('.com')) return;
+      usedEmails.add(e);
+      const cleanedName = cleanName(name);
+      if (cleanedName && cleanedName.length > 1) {
+        leads.push({ name: cleanedName, email, sourceUrl: sourceUrl || '' });
+      }
+    }
+
+    // Strategy 1: AI Overview bullet list
+    const aiListItems = document.querySelectorAll('[class*="yDYNvb"] li, [class*="ULSxyf"] li, .wDYxhc li, [data-attrid] li');
+    aiListItems.forEach(li => {
+      const text = li.innerText || '';
+      const emails = text.match(EMAIL_RE) || [];
+      if (emails.length === 0) return;
+      const bold = li.querySelector('b, strong');
+      let name = bold?.innerText?.trim() || '';
+      if (!name) name = text.split(/\n|Email:/i)[0].trim();
+      emails.forEach(email => addLead(name || 'Business', email, window.location.href));
+    });
+
+    // Strategy 2: Paragraph / snippet blocks
+    if (leads.length === 0) {
+      const blocks = document.querySelectorAll('p, li, .VwiC3b, .yXK7lf, [class*="LGOjhe"], span.st');
+      blocks.forEach(block => {
+        const text = block.innerText || '';
+        const emails = text.match(EMAIL_RE) || [];
+        if (emails.length === 0) return;
+        const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+        emails.forEach(email => {
+          const emailLineIdx = lines.findIndex(l => l.includes(email));
+          let name = '';
+          for (let i = emailLineIdx - 1; i >= 0; i--) {
+            if (!lines[i].match(EMAIL_RE) && lines[i].length > 2) {
+              name = lines[i];
+              break;
+            }
+          }
+          const bold = block.querySelector('b, strong');
+          if (bold) name = bold.innerText.trim() || name;
+          addLead(name || 'Business', email, window.location.href);
+        });
+      });
+    }
+
+    // Strategy 3: Knowledge panel / sidebar cards
+    document.querySelectorAll('[data-attrid*="kc:/"], .kp-wholepage, .osrp-blk').forEach(card => {
+      const text = card.innerText || '';
+      const emails = text.match(EMAIL_RE) || [];
+      if (emails.length === 0) return;
+      const titleEl = card.querySelector('h2, h3, [data-attrid*="title"]');
+      const name = titleEl?.innerText?.trim() || text.split('\n')[0].trim();
+      emails.forEach(email => addLead(name, email, window.location.href));
+    });
+
+    // Collect organic result links for site-visiting fallback
+    const links = [];
+    document.querySelectorAll('div.g').forEach(item => {
+      const anchor = item.querySelector('a[href^="http"]');
+      const titleEl = item.querySelector('h3');
+      if (anchor && titleEl) {
+        links.push({
+          title: titleEl.innerText.replace(/\s*[-|].*$/, '').trim(),
+          url: anchor.href,
+        });
+      }
+    });
+
+    const rawEmails = (document.body.innerText.match(EMAIL_RE) || []);
+    return { leads, links, rawEmails };
+  });
+}
+
+async function getGoogleResults(page, query) {
+  try {
+    console.log(`\n🔎 Searching: "${query}"`);
+    await page.goto(`https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en`, {
+      waitUntil: 'networkidle2',
+      timeout: 30000,
+    });
+    await new Promise(r => setTimeout(r, 2000 + Math.random() * 2000));
+
+    const title = await page.title();
+    if (title.toLowerCase().includes('captcha') || title.toLowerCase().includes('sorry')) {
+      await waitForCaptcha(page);
+    }
+
+    const { leads, links, rawEmails } = await scrapeGooglePage(page);
+    // Capture the current Google search URL as the source for these leads
+    const searchUrl = page.url();
+    leads.forEach(l => { if (!l.sourceUrl) l.sourceUrl = searchUrl; });
+
+    console.log(`   Found ${leads.length} named leads on page, ${links.length} links to visit`);
+    if (rawEmails.length > 0) {
+      const unique = [...new Set(rawEmails)];
+      console.log(`   Emails spotted: ${unique.join(', ')}`);
+    }
+
+    return { leads, links, searchUrl };
+  } catch (err) {
+    console.log(`  ⚠️  Search error: ${err.message}`);
+    return { leads: [], links: [], searchUrl: '' };
+  }
+}
+
+async function scrapeEmailFromSite(browser, url) {
+  if (SKIP_DOMAINS.some(d => url.includes(d))) return null;
+  const page = await browser.newPage();
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await new Promise(r => setTimeout(r, 1000));
+    let text = await page.evaluate(() => document.body.innerText);
+    let emails = filterEmails(text.match(EMAIL_REGEX) || []);
+
+    if (emails.length === 0) {
+      try {
+        const base = new URL(url);
+        await page.goto(`${base.origin}/contact`, { waitUntil: 'domcontentloaded', timeout: 10000 });
+        await new Promise(r => setTimeout(r, 800));
+        text = await page.evaluate(() => document.body.innerText);
+        emails = filterEmails(text.match(EMAIL_REGEX) || []);
+      } catch (_) {}
+    }
+
+    if (emails.length === 0) {
+      try {
+        const base = new URL(url);
+        await page.goto(`${base.origin}/about`, { waitUntil: 'domcontentloaded', timeout: 10000 });
+        await new Promise(r => setTimeout(r, 800));
+        text = await page.evaluate(() => document.body.innerText);
+        emails = filterEmails(text.match(EMAIL_REGEX) || []);
+      } catch (_) {}
+    }
+
+    return emails[0] || null;
+  } catch {
+    return null;
+  } finally {
+    await page.close();
+  }
+}
+
+async function findLeads(browser, selected, location, maxLeads) {
+  const page = await browser.newPage();
+  await page.setUserAgent(
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+  );
+  await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  });
+
+  const queries = [
+    `${selected.keyword} ${location} gmail`,
+    `${selected.keyword} clinic ${location} email`,
+    `${selected.keyword} ${location} Philippines email contact`,
+    `${selected.keyword} ${location} yahoo email`,
+    `${selected.keyword} near ${location} Philippines email`,
+  ];
+
+  const allLeads = [];
+  const allLinks = [];
+  const usedEmails = new Set();
+
+  for (const query of queries) {
+    if (allLeads.length >= maxLeads) break;
+
+    const { leads, links } = await getGoogleResults(page, query);
+
+    for (const lead of leads) {
+      if (allLeads.length >= maxLeads) break;
+      const cleanEmail = lead.email.toLowerCase();
+      // Extra guard: email must end with a real TLD (2-6 chars)
+      if (!/\.[a-zA-Z]{2,6}$/.test(lead.email)) continue;
+      if (!usedEmails.has(cleanEmail) && filterEmails([lead.email]).length > 0) {
+        usedEmails.add(cleanEmail);
+        // Apply one final name clean in case scraper missed something
+        lead.name = cleanBusinessName(lead.name);
+        if (!lead.name) continue;
+        allLeads.push(lead);
+        console.log(`  ✅ ${lead.name} — ${lead.email} (${allLeads.length}/${maxLeads})`);
+      }
+    }
+
+    for (const link of links) {
+      if (!allLinks.find(x => x.url === link.url) && !SKIP_DOMAINS.some(d => link.url.includes(d))) {
+        allLinks.push(link);
+      }
+    }
+
+    await new Promise(r => setTimeout(r, 2000 + Math.random() * 2000));
+  }
+
+  await page.close();
+
+  // Visit individual sites if still need more leads
+  if (allLeads.length < maxLeads && allLinks.length > 0) {
+    console.log(`\n📄 Need ${maxLeads - allLeads.length} more. Visiting ${allLinks.length} sites...\n`);
+    for (const result of allLinks) {
+      if (allLeads.length >= maxLeads) break;
+      console.log(`  🌐 Checking: ${result.title}`);
+      const email = await scrapeEmailFromSite(browser, result.url);
+      if (email && !usedEmails.has(email.toLowerCase()) && filterEmails([email]).length > 0) {
+        usedEmails.add(email.toLowerCase());
+        const cleanedTitle = cleanBusinessName(result.title);
+        allLeads.push({ name: cleanedTitle, email, sourceUrl: result.url });
+        console.log(`  ✅ ${cleanedTitle} — ${email} (${allLeads.length}/${maxLeads})`);
+      } else {
+        console.log(`  ❌ No email`);
+      }
+    }
+  }
+
+  return allLeads;
+}
+
+// ─── FIXED: open Vercel app + one proof-read tab per lead ────────────────────
+async function fillVercelForm(browser, leads, businessTypeLabel) {
+  console.log(`\n📋 Opening Vercel app: ${VERCEL_APP_URL}`);
+
+  // Re-use the default context so tabs are visible and active
+  const context = browser.defaultBrowserContext();
+  const formPage = await context.newPage();
+  await formPage.bringToFront();
+  await formPage.goto(VERCEL_APP_URL, { waitUntil: 'networkidle2' });
+  await new Promise(r => setTimeout(r, 2000));
+
+  for (let i = 0; i < leads.length; i++) {
+    const lead = leads[i];
+    console.log(`\n✍️  Filling lead ${i + 1}/${leads.length}: ${lead.name} <${lead.email}>`);
+
+    // ── Open proof-read tab for this lead ──
+    if (lead.sourceUrl) {
+      const proofPage = await context.newPage();
+      await proofPage.goto(lead.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+      console.log(`  🔗 Proof tab opened: ${lead.sourceUrl}`);
+      // Switch back to form page
+      await formPage.bringToFront();
+      await new Promise(r => setTimeout(r, 600));
+    }
+
+    // Add lead row for index > 0
+    if (i > 0) {
+      console.log(`  ➕ Clicking Add lead...`);
+      const addBtn = await formPage.evaluateHandle(() =>
+        Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Add lead'))
+      );
+      const el = addBtn.asElement();
+      if (el) {
+        await el.click();
+        await new Promise(r => setTimeout(r, 1200));
+      } else {
+        console.log('  ⚠️  Add lead button not found!');
+      }
+    }
+
+    const emailInputs = await formPage.$$('input[placeholder="owner@clinic.com"]');
+    const nameInputs  = await formPage.$$('input[placeholder="Smile Dental Clinic"]');
+
+    if (emailInputs[i]) {
+      await emailInputs[i].click({ clickCount: 3 });
+      await emailInputs[i].type(lead.email, { delay: 40 });
+    }
+
+    if (nameInputs[i]) {
+      await nameInputs[i].click({ clickCount: 3 });
+      await nameInputs[i].type(lead.name, { delay: 40 });
+    }
+
+    // Click the matching business type button
+    const allBtns = await formPage.$$('button');
+    for (const btn of allBtns) {
+      const text = await btn.evaluate(el => el.innerText.trim());
+      if (text.toLowerCase().includes(businessTypeLabel.split(' ')[0].toLowerCase())) {
+        await btn.click();
+        break;
+      }
+    }
+
+    await new Promise(r => setTimeout(r, 1000));
+  }
+
+  console.log('\n✅ All leads filled!');
+}
+
+async function main() {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+
+  console.log('\n=== 🔍 Cold Email Lead Finder (Puppeteer) ===\n');
+  BUSINESS_TYPES.forEach((t, i) => console.log(`  ${i + 1}. ${t.label}`));
+
+  let choice = -1;
+  while (choice < 0 || choice > 3) {
+    const input = await ask(rl, '\nPick business type (1-4): ');
+    choice = parseInt(input) - 1;
+    if (isNaN(choice) || choice < 0 || choice > 3) {
+      console.log('Please enter a number between 1 and 4.');
+      choice = -1;
+    }
+  }
+
+  const selected  = BUSINESS_TYPES[choice];
+  const location  = (await ask(rl, 'Enter location (e.g. Manila, Quezon City): ')).trim();
+
+  let maxLeads = 0;
+  while (maxLeads < 1 || maxLeads > 10) {
+    const input = await ask(rl, 'How many leads do you want? (1-10): ');
+    maxLeads = parseInt(input);
+    if (isNaN(maxLeads) || maxLeads < 1 || maxLeads > 10) {
+      console.log('Please enter a number between 1 and 10.');
+      maxLeads = 0;
+    }
+  }
+
+  rl.close();
+
+  if (!location) { console.log('❌ Location cannot be empty.'); return; }
+
+  console.log(`\n🚀 Finding up to ${maxLeads} ${selected.label} leads in ${location}...`);
+  console.log('💡 If a CAPTCHA appears, solve it manually and the script will continue.\n');
+
+  const browser = await puppeteer.launch({
+    headless: false,
+    defaultViewport: null,
+    args: ['--start-maximized', '--disable-blink-features=AutomationControlled'],
+  });
+
+  try {
+    let leads = await findLeads(browser, selected, location, maxLeads);
+
+    if (leads.length === 0) {
+      console.log('\n⚠️  No emails found. Submitting placeholder.');
+      leads = [{ name: 'No leads found', email: 'none@none.com', sourceUrl: '' }];
+    } else {
+      console.log(`\n🎯 ${leads.length} leads found:`);
+      leads.forEach((l, i) => console.log(`  ${i + 1}. ${l.name} — ${l.email}`));
+    }
+
+    await fillVercelForm(browser, leads, selected.label);
+    console.log('\n🔍 Browser left open so you can proof-read each lead tab.');
+    console.log('   Close the browser window manually when done.\n');
+  } catch (err) {
+    console.error('❌ Error:', err.message);
+  }
+}
+
+main();
